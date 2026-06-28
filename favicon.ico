@@ -1,0 +1,531 @@
+import React, { useState, useMemo, useCallback, useEffect } from 'react';
+import { Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend, Line, ComposedChart } from 'recharts';
+import { Plus, Pencil, Trash2, RefreshCw, X } from 'lucide-react';
+
+// ---------- localStorage 儲存層 ----------
+// 設計成獨立函式，未來若要換成真正的資料庫（例如 Supabase/Firebase），
+// 只需要替換這幾個函式內部的實作，外部呼叫方式不需要改動。
+const STORAGE_KEYS = {
+  holdings: 'stock_app_holdings_v1',
+  realized: 'stock_app_realized_v1',
+  series: 'stock_app_series_v1',
+};
+
+function loadFromStorage(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+function saveToStorage(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch (e) {
+    console.error('儲存失敗', e);
+  }
+}
+
+// ---------- 工具函式 ----------
+const fmt = (n, digits = 0) => {
+  if (n === null || n === undefined || Number.isNaN(n)) return '-';
+  return n.toLocaleString('zh-TW', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+};
+const fmtSigned = (n, digits = 0) => {
+  if (n === null || n === undefined || Number.isNaN(n)) return '-';
+  const s = n > 0 ? '+' : '';
+  return s + fmt(n, digits);
+};
+const fmtPct = (n) => {
+  if (n === null || n === undefined || Number.isNaN(n)) return '-';
+  const s = n > 0 ? '+' : '';
+  return `${s}${n.toFixed(2)}%`;
+};
+// 台股慣例：紅漲綠跌
+const gainColor = (n) => (n > 0 ? '#c0392b' : n < 0 ? '#1e8a4c' : '#5c594e');
+
+const uid = () => Math.random().toString(36).slice(2, 10);
+
+// ---------- 預設示意資料（僅第一次使用、尚無任何資料時顯示）----------
+const SEED_HOLDINGS = [
+  { id: uid(), code: '2330', name: '台積電', shares: 1000, avgCost: 850, currentPrice: 1015, sector: '半導體' },
+  { id: uid(), code: '3037', name: '欣興', shares: 2000, avgCost: 145, currentPrice: 168, sector: 'PCB' },
+];
+
+const SEED_REALIZED = [];
+
+function genSeedSeries() {
+  const days = 60;
+  const out = [];
+  let port = 0, e0050 = 0, e981 = 0;
+  const today = new Date();
+  for (let i = days; i >= 0; i--) {
+    const d = new Date(today);
+    d.setDate(d.getDate() - i);
+    port += (Math.random() - 0.42) * 1.1;
+    e0050 += (Math.random() - 0.48) * 0.75;
+    e981 += (Math.random() - 0.45) * 0.95;
+    out.push({
+      date: `${d.getMonth() + 1}/${d.getDate()}`,
+      fullDate: d.toISOString().slice(0, 10),
+      portfolio: Number(port.toFixed(2)),
+      e0050: Number(e0050.toFixed(2)),
+      e981: Number(e981.toFixed(2)),
+    });
+  }
+  return out;
+}
+
+// ---------- 主元件 ----------
+export default function App() {
+  const [tab, setTab] = useState('positions');
+  const [holdings, setHoldings] = useState(() => loadFromStorage(STORAGE_KEYS.holdings, SEED_HOLDINGS));
+  const [realized, setRealized] = useState(() => loadFromStorage(STORAGE_KEYS.realized, SEED_REALIZED));
+  const [series, setSeries] = useState(() => loadFromStorage(STORAGE_KEYS.series, null) || genSeedSeries());
+  const [editing, setEditing] = useState(null);
+  const [showRealizedForm, setShowRealizedForm] = useState(false);
+  const [priceEditId, setPriceEditId] = useState(null);
+  const [tempPrice, setTempPrice] = useState('');
+
+  // 任何資料變動都自動寫回 localStorage
+  useEffect(() => { saveToStorage(STORAGE_KEYS.holdings, holdings); }, [holdings]);
+  useEffect(() => { saveToStorage(STORAGE_KEYS.realized, realized); }, [realized]);
+  useEffect(() => { saveToStorage(STORAGE_KEYS.series, series); }, [series]);
+
+  const computed = useMemo(() => {
+    return holdings.map(h => {
+      const cost = h.shares * h.avgCost;
+      const value = h.shares * h.currentPrice;
+      const unrealizedPL = value - cost;
+      const unrealizedPct = cost > 0 ? (unrealizedPL / cost) * 100 : 0;
+      return { ...h, cost, value, unrealizedPL, unrealizedPct };
+    });
+  }, [holdings]);
+
+  const totals = useMemo(() => {
+    const totalCost = computed.reduce((s, h) => s + h.cost, 0);
+    const totalValue = computed.reduce((s, h) => s + h.value, 0);
+    const totalUnrealized = totalValue - totalCost;
+    const totalUnrealizedPct = totalCost > 0 ? (totalUnrealized / totalCost) * 100 : 0;
+    const totalRealized = realized.reduce((s, r) => s + r.amount, 0);
+    return { totalCost, totalValue, totalUnrealized, totalUnrealizedPct, totalRealized };
+  }, [computed, realized]);
+
+  const latestCompare = series[series.length - 1] || { portfolio: 0, e0050: 0, e981: 0 };
+
+  const saveHolding = useCallback((data) => {
+    setHoldings(prev => {
+      if (data.id) return prev.map(h => h.id === data.id ? { ...h, ...data } : h);
+      return [...prev, { ...data, id: uid() }];
+    });
+    setEditing(null);
+  }, []);
+
+  const deleteHolding = useCallback((id) => {
+    setHoldings(prev => prev.filter(h => h.id !== id));
+  }, []);
+
+  const updatePrice = useCallback((id, price) => {
+    setHoldings(prev => prev.map(h => h.id === id ? { ...h, currentPrice: price } : h));
+  }, []);
+
+  const addRealized = useCallback((data) => {
+    setRealized(prev => [{ ...data, id: uid() }, ...prev]);
+    setShowRealizedForm(false);
+  }, []);
+
+  const deleteRealized = useCallback((id) => {
+    setRealized(prev => prev.filter(r => r.id !== id));
+  }, []);
+
+  // 每日報酬率快照：記錄當下投組報酬率與兩個 ETF 報酬率（手動輸入 ETF 報酬率）
+  const [showSnapshotForm, setShowSnapshotForm] = useState(false);
+  const addSnapshot = useCallback((data) => {
+    setSeries(prev => [...prev, data]);
+    setShowSnapshotForm(false);
+  }, []);
+
+  return (
+    <div style={{
+      fontFamily: "'Inter', 'Noto Sans TC', -apple-system, sans-serif",
+      maxWidth: 1000,
+      margin: '0 auto',
+      color: '#1a1d23',
+      background: '#f7f6f3',
+      minHeight: '100vh',
+      padding: '0 0 48px',
+    }}>
+      <style>{`
+        * { box-sizing: border-box; }
+        body { margin: 0; background: #f7f6f3; }
+        .num { font-family: 'IBM Plex Mono', 'SF Mono', monospace; font-feature-settings: "tnum"; }
+        .stock-app-btn {
+          display: inline-flex; align-items: center; gap: 6px;
+          padding: 8px 14px; border-radius: 8px; border: 1px solid #d8d5cc;
+          background: #fff; color: #1a1d23; font-size: 13.5px; font-weight: 500;
+          cursor: pointer; transition: all .15s;
+        }
+        .stock-app-btn:hover { background: #f0eee8; border-color: #b8b4a8; }
+        .stock-app-btn-primary { background: #1a1d23; color: #fff; border-color: #1a1d23; }
+        .stock-app-btn-primary:hover { background: #34373d; }
+        .stock-app-tab {
+          padding: 10px 18px; font-size: 14px; font-weight: 500; cursor: pointer;
+          border-bottom: 2px solid transparent; color: #8a8678; transition: all .15s;
+        }
+        .stock-app-tab.active { color: #1a1d23; border-bottom-color: #c0392b; }
+        .stock-app-input {
+          width: 100%; padding: 8px 10px; border-radius: 6px; border: 1px solid #d8d5cc;
+          font-size: 13.5px; background: #fff;
+        }
+        .stock-app-input:focus { outline: none; border-color: #1a1d23; }
+        .stock-app-table th { text-align: right; font-size: 12px; font-weight: 500; color: #8a8678; padding: 8px 10px; border-bottom: 1px solid #e4e1d8; white-space: nowrap; }
+        .stock-app-table th:first-child, .stock-app-table th:nth-child(2) { text-align: left; }
+        .stock-app-table td { padding: 10px 10px; font-size: 13.5px; border-bottom: 1px solid #ece9e0; text-align: right; }
+        .stock-app-table td:first-child, .stock-app-table td:nth-child(2) { text-align: left; }
+        .stock-app-table tr:hover { background: #fbfaf7; }
+        @media (max-width: 640px) {
+          .stock-app-table th, .stock-app-table td { font-size: 12px; padding: 8px 6px; }
+        }
+      `}</style>
+
+      <div style={{ padding: '28px 20px 0' }}>
+        <h1 style={{ fontSize: 22, fontWeight: 600, margin: 0, letterSpacing: '-0.01em' }}>持股管理</h1>
+        <p style={{ fontSize: 13, color: '#8a8678', margin: '4px 0 20px' }}>
+          {new Date().toLocaleDateString('zh-TW', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' })} ・ 資料已自動儲存在本機
+        </p>
+      </div>
+
+      <div style={{ display: 'flex', gap: 4, borderBottom: '1px solid #e4e1d8', padding: '0 20px', overflowX: 'auto' }}>
+        <div className={`stock-app-tab ${tab === 'positions' ? 'active' : ''}`} onClick={() => setTab('positions')}>部位總覽</div>
+        <div className={`stock-app-tab ${tab === 'manage' ? 'active' : ''}`} onClick={() => setTab('manage')}>持股管理</div>
+        <div className={`stock-app-tab ${tab === 'chart' ? 'active' : ''}`} onClick={() => setTab('chart')}>報酬率比較</div>
+      </div>
+
+      <div style={{ padding: '20px 20px' }}>
+        {tab === 'positions' && (
+          <div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 12, marginBottom: 20 }}>
+              <SummaryCard label="總市值" value={`NT$ ${fmt(totals.totalValue)}`} />
+              <SummaryCard label="總成本" value={`NT$ ${fmt(totals.totalCost)}`} />
+              <SummaryCard label="未實現損益" value={fmtSigned(totals.totalUnrealized)} sub={fmtPct(totals.totalUnrealizedPct)} color={gainColor(totals.totalUnrealized)} />
+              <SummaryCard label="已實現損益（累計）" value={fmtSigned(totals.totalRealized)} color={gainColor(totals.totalRealized)} />
+            </div>
+
+            <div style={{ background: '#fff', borderRadius: 12, border: '1px solid #e4e1d8', overflow: 'hidden' }}>
+              <div style={{ overflowX: 'auto' }}>
+                <table className="stock-app-table" style={{ width: '100%', borderCollapse: 'collapse' }}>
+                  <thead>
+                    <tr>
+                      <th>代號</th><th>名稱</th><th>股數</th><th>成本價</th><th>現價</th><th>市值</th><th>未實現損益</th><th>報酬率</th><th></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {computed.map(h => (
+                      <tr key={h.id}>
+                        <td className="num">{h.code}</td>
+                        <td>{h.name}</td>
+                        <td className="num">{fmt(h.shares)}</td>
+                        <td className="num">{fmt(h.avgCost, 2)}</td>
+                        <td>
+                          {priceEditId === h.id ? (
+                            <input
+                              autoFocus
+                              className="stock-app-input num"
+                              style={{ width: 80, padding: '4px 6px', display: 'inline-block' }}
+                              value={tempPrice}
+                              onChange={e => setTempPrice(e.target.value)}
+                              onKeyDown={e => {
+                                if (e.key === 'Enter') {
+                                  const p = parseFloat(tempPrice);
+                                  if (!Number.isNaN(p) && p > 0) updatePrice(h.id, p);
+                                  setPriceEditId(null);
+                                }
+                                if (e.key === 'Escape') setPriceEditId(null);
+                              }}
+                              onBlur={() => {
+                                const p = parseFloat(tempPrice);
+                                if (!Number.isNaN(p) && p > 0) updatePrice(h.id, p);
+                                setPriceEditId(null);
+                              }}
+                            />
+                          ) : (
+                            <span className="num" style={{ cursor: 'pointer', borderBottom: '1px dashed #b8b4a8' }}
+                              onClick={() => { setPriceEditId(h.id); setTempPrice(String(h.currentPrice)); }}>
+                              {fmt(h.currentPrice, 2)}
+                            </span>
+                          )}
+                        </td>
+                        <td className="num">{fmt(h.value)}</td>
+                        <td className="num" style={{ color: gainColor(h.unrealizedPL), fontWeight: 500 }}>{fmtSigned(h.unrealizedPL)}</td>
+                        <td className="num" style={{ color: gainColor(h.unrealizedPct), fontWeight: 500 }}>{fmtPct(h.unrealizedPct)}</td>
+                        <td>
+                          <button onClick={() => { setPriceEditId(h.id); setTempPrice(String(h.currentPrice)); }}
+                            style={{ border: 'none', background: 'none', cursor: 'pointer', color: '#8a8678', padding: 4 }}>
+                            <RefreshCw size={14} />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                    {computed.length === 0 && (
+                      <tr><td colSpan={9} style={{ textAlign: 'center', color: '#8a8678', padding: 32 }}>尚無持股，請至「持股管理」新增</td></tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+            <p style={{ fontSize: 12, color: '#a8a496', marginTop: 10 }}>點擊現價數字可直接更新報價</p>
+
+            <div style={{ marginTop: 28 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
+                <h3 style={{ fontSize: 15, fontWeight: 600, margin: 0 }}>已實現損益紀錄</h3>
+                <button className="stock-app-btn" onClick={() => setShowRealizedForm(true)}><Plus size={14} /> 新增紀錄</button>
+              </div>
+              <div style={{ background: '#fff', borderRadius: 12, border: '1px solid #e4e1d8', overflow: 'hidden' }}>
+                <table className="stock-app-table" style={{ width: '100%', borderCollapse: 'collapse' }}>
+                  <thead><tr><th>日期</th><th>代號／名稱</th><th>備註</th><th>損益金額</th><th></th></tr></thead>
+                  <tbody>
+                    {realized.map(r => (
+                      <tr key={r.id}>
+                        <td className="num">{r.date}</td>
+                        <td>{r.code} {r.name}</td>
+                        <td style={{ color: '#5c594e' }}>{r.note || '-'}</td>
+                        <td className="num" style={{ color: gainColor(r.amount), fontWeight: 500 }}>{fmtSigned(r.amount)}</td>
+                        <td><button onClick={() => deleteRealized(r.id)} style={{ border: 'none', background: 'none', cursor: 'pointer', color: '#a8a496' }}><Trash2 size={14} /></button></td>
+                      </tr>
+                    ))}
+                    {realized.length === 0 && (
+                      <tr><td colSpan={5} style={{ textAlign: 'center', color: '#8a8678', padding: 24 }}>尚無已實現損益紀錄</td></tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === 'manage' && (
+          <div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 8 }}>
+              <p style={{ fontSize: 13, color: '#8a8678', margin: 0 }}>新增、編輯或刪除持股部位</p>
+              <button className="stock-app-btn stock-app-btn-primary" onClick={() => setEditing('new')}><Plus size={14} /> 新增持股</button>
+            </div>
+            <div style={{ display: 'grid', gap: 10 }}>
+              {holdings.map(h => (
+                <div key={h.id} style={{ background: '#fff', border: '1px solid #e4e1d8', borderRadius: 10, padding: '14px 16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                  <div>
+                    <div style={{ fontWeight: 600, fontSize: 14 }}>{h.code} {h.name}</div>
+                    <div style={{ fontSize: 12.5, color: '#8a8678', marginTop: 2 }} className="num">
+                      {fmt(h.shares)} 股 ・ 均價 {fmt(h.avgCost, 2)} ・ {h.sector || '未分類'}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button className="stock-app-btn" onClick={() => setEditing(h)}><Pencil size={13} /> 編輯</button>
+                    <button className="stock-app-btn" onClick={() => deleteHolding(h.id)} style={{ color: '#c0392b' }}><Trash2 size={13} /> 刪除</button>
+                  </div>
+                </div>
+              ))}
+              {holdings.length === 0 && (
+                <div style={{ textAlign: 'center', padding: 40, color: '#8a8678', background: '#fff', borderRadius: 10, border: '1px solid #e4e1d8' }}>
+                  尚無持股，點擊右上方「新增持股」開始記錄
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {tab === 'chart' && (
+          <div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 8 }}>
+              <p style={{ fontSize: 13, color: '#8a8678', margin: 0 }}>每日記錄一次，逐步累積真實比較曲線</p>
+              <button className="stock-app-btn stock-app-btn-primary" onClick={() => setShowSnapshotForm(true)}><Plus size={14} /> 記錄今日報酬率</button>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 12, marginBottom: 18 }}>
+              <SummaryCard label="我的投組（累計報酬率）" value={fmtPct(latestCompare.portfolio)} color={gainColor(latestCompare.portfolio)} />
+              <SummaryCard label="0050 ETF（累計報酬率）" value={fmtPct(latestCompare.e0050)} color={gainColor(latestCompare.e0050)} />
+              <SummaryCard label="00981A（累計報酬率）" value={fmtPct(latestCompare.e981)} color={gainColor(latestCompare.e981)} />
+            </div>
+
+            <div style={{ background: '#fff', borderRadius: 12, border: '1px solid #e4e1d8', padding: '20px 16px 8px' }}>
+              <p style={{ fontSize: 13, fontWeight: 500, color: '#5c594e', margin: '0 0 12px 6px' }}>累計報酬率比較（%）</p>
+              <ResponsiveContainer width="100%" height={320}>
+                <ComposedChart data={series} margin={{ top: 4, right: 8, left: 0, bottom: 0 }}>
+                  <defs>
+                    <linearGradient id="portGrad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="#c0392b" stopOpacity={0.18} />
+                      <stop offset="100%" stopColor="#c0392b" stopOpacity={0} />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid strokeDasharray="2 4" stroke="#e4e1d8" vertical={false} />
+                  <XAxis dataKey="date" tick={{ fontSize: 11, fill: '#8a8678' }} interval={Math.max(Math.floor(series.length / 8), 0)} axisLine={{ stroke: '#e4e1d8' }} tickLine={false} />
+                  <YAxis tick={{ fontSize: 11, fill: '#8a8678' }} tickFormatter={v => `${v}%`} axisLine={false} tickLine={false} width={44} />
+                  <Tooltip formatter={(v, name) => [`${Number(v).toFixed(2)}%`, name]} contentStyle={{ fontSize: 12.5, borderRadius: 8, border: '1px solid #e4e1d8' }} />
+                  <Legend wrapperStyle={{ fontSize: 12.5 }} />
+                  <Area type="monotone" dataKey="portfolio" name="我的投組" stroke="#c0392b" strokeWidth={2.2} fill="url(#portGrad)" dot={false} />
+                  <Line type="monotone" dataKey="e0050" name="0050 ETF" stroke="#2c6e9e" strokeWidth={1.6} dot={false} />
+                  <Line type="monotone" dataKey="e981" name="00981A" stroke="#9a8642" strokeWidth={1.6} dot={false} strokeDasharray="4 3" />
+                </ComposedChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {editing && <HoldingForm initial={editing === 'new' ? null : editing} onSave={saveHolding} onClose={() => setEditing(null)} />}
+      {showRealizedForm && <RealizedForm onSave={addRealized} onClose={() => setShowRealizedForm(false)} />}
+      {showSnapshotForm && <SnapshotForm onSave={addSnapshot} onClose={() => setShowSnapshotForm(false)} />}
+    </div>
+  );
+}
+
+function SummaryCard({ label, value, sub, color }) {
+  return (
+    <div style={{ background: '#fff', border: '1px solid #e4e1d8', borderRadius: 12, padding: '14px 16px' }}>
+      <div style={{ fontSize: 12, color: '#8a8678', marginBottom: 6 }}>{label}</div>
+      <div className="num" style={{ fontSize: 20, fontWeight: 600, color: color || '#1a1d23' }}>{value}</div>
+      {sub && <div className="num" style={{ fontSize: 12.5, color: color || '#8a8678', marginTop: 2 }}>{sub}</div>}
+    </div>
+  );
+}
+
+function ModalShell({ title, onClose, children }) {
+  return (
+    <div style={{ position: 'fixed', inset: 0, background: 'rgba(20,18,14,0.4)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 50, padding: 16 }} onClick={onClose}>
+      <div style={{ background: '#fff', borderRadius: 14, padding: 24, width: '100%', maxWidth: 420, maxHeight: '90vh', overflowY: 'auto' }} onClick={e => e.stopPropagation()}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 18 }}>
+          <h3 style={{ fontSize: 16, fontWeight: 600, margin: 0 }}>{title}</h3>
+          <button onClick={onClose} style={{ border: 'none', background: 'none', cursor: 'pointer', color: '#8a8678' }}><X size={18} /></button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function Field({ label, children }) {
+  return (
+    <div style={{ marginBottom: 12 }}>
+      <label style={{ display: 'block', fontSize: 12.5, color: '#5c594e', marginBottom: 5, fontWeight: 500 }}>{label}</label>
+      {children}
+    </div>
+  );
+}
+
+function HoldingForm({ initial, onSave, onClose }) {
+  const [code, setCode] = useState(initial?.code || '');
+  const [name, setName] = useState(initial?.name || '');
+  const [shares, setShares] = useState(initial?.shares ?? '');
+  const [avgCost, setAvgCost] = useState(initial?.avgCost ?? '');
+  const [currentPrice, setCurrentPrice] = useState(initial?.currentPrice ?? '');
+  const [sector, setSector] = useState(initial?.sector || '');
+  const [error, setError] = useState('');
+
+  const submit = () => {
+    const sharesNum = parseFloat(shares);
+    const costNum = parseFloat(avgCost);
+    const priceNum = currentPrice === '' ? costNum : parseFloat(currentPrice);
+    if (!code.trim() || !name.trim()) { setError('請輸入股票代號與名稱'); return; }
+    if (Number.isNaN(sharesNum) || sharesNum <= 0) { setError('股數需為正數'); return; }
+    if (Number.isNaN(costNum) || costNum <= 0) { setError('成本價需為正數'); return; }
+    onSave({
+      id: initial?.id,
+      code: code.trim(),
+      name: name.trim(),
+      shares: sharesNum,
+      avgCost: costNum,
+      currentPrice: Number.isNaN(priceNum) ? costNum : priceNum,
+      sector: sector.trim(),
+    });
+  };
+
+  return (
+    <ModalShell title={initial ? '編輯持股' : '新增持股'} onClose={onClose}>
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+        <Field label="股票代號"><input className="stock-app-input" value={code} onChange={e => setCode(e.target.value)} placeholder="例：2330" /></Field>
+        <Field label="股票名稱"><input className="stock-app-input" value={name} onChange={e => setName(e.target.value)} placeholder="例：台積電" /></Field>
+      </div>
+      <Field label="產業分類（選填）"><input className="stock-app-input" value={sector} onChange={e => setSector(e.target.value)} placeholder="例：半導體" /></Field>
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+        <Field label="持有股數"><input className="stock-app-input num" type="number" value={shares} onChange={e => setShares(e.target.value)} placeholder="1000" /></Field>
+        <Field label="平均成本價"><input className="stock-app-input num" type="number" value={avgCost} onChange={e => setAvgCost(e.target.value)} placeholder="850" /></Field>
+      </div>
+      <Field label="目前股價（選填，預設等於成本價）">
+        <input className="stock-app-input num" type="number" value={currentPrice} onChange={e => setCurrentPrice(e.target.value)} placeholder={avgCost || '850'} />
+      </Field>
+      {error && <p style={{ color: '#c0392b', fontSize: 12.5, margin: '4px 0 10px' }}>{error}</p>}
+      <div style={{ display: 'flex', gap: 8, marginTop: 16 }}>
+        <button className="stock-app-btn stock-app-btn-primary" style={{ flex: 1, justifyContent: 'center' }} onClick={submit}>儲存</button>
+        <button className="stock-app-btn" style={{ flex: 1, justifyContent: 'center' }} onClick={onClose}>取消</button>
+      </div>
+    </ModalShell>
+  );
+}
+
+function RealizedForm({ onSave, onClose }) {
+  const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
+  const [code, setCode] = useState('');
+  const [name, setName] = useState('');
+  const [amount, setAmount] = useState('');
+  const [note, setNote] = useState('');
+  const [error, setError] = useState('');
+
+  const submit = () => {
+    const amt = parseFloat(amount);
+    if (!code.trim() || !name.trim()) { setError('請輸入股票代號與名稱'); return; }
+    if (Number.isNaN(amt)) { setError('請輸入損益金額（可為負數）'); return; }
+    onSave({ date, code: code.trim(), name: name.trim(), amount: amt, note: note.trim() });
+  };
+
+  return (
+    <ModalShell title="新增已實現損益" onClose={onClose}>
+      <Field label="交易日期"><input className="stock-app-input" type="date" value={date} onChange={e => setDate(e.target.value)} /></Field>
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+        <Field label="股票代號"><input className="stock-app-input" value={code} onChange={e => setCode(e.target.value)} placeholder="例：3044" /></Field>
+        <Field label="股票名稱"><input className="stock-app-input" value={name} onChange={e => setName(e.target.value)} placeholder="例：健鼎" /></Field>
+      </div>
+      <Field label="已實現損益金額（虧損請輸入負數）">
+        <input className="stock-app-input num" type="number" value={amount} onChange={e => setAmount(e.target.value)} placeholder="18500 或 -4200" />
+      </Field>
+      <Field label="備註（選填）"><input className="stock-app-input" value={note} onChange={e => setNote(e.target.value)} placeholder="例：出清，獲利入袋" /></Field>
+      {error && <p style={{ color: '#c0392b', fontSize: 12.5, margin: '4px 0 10px' }}>{error}</p>}
+      <div style={{ display: 'flex', gap: 8, marginTop: 16 }}>
+        <button className="stock-app-btn stock-app-btn-primary" style={{ flex: 1, justifyContent: 'center' }} onClick={submit}>儲存</button>
+        <button className="stock-app-btn" style={{ flex: 1, justifyContent: 'center' }} onClick={onClose}>取消</button>
+      </div>
+    </ModalShell>
+  );
+}
+
+function SnapshotForm({ onSave, onClose }) {
+  const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
+  const [portfolio, setPortfolio] = useState('');
+  const [e0050, setE0050] = useState('');
+  const [e981, setE981] = useState('');
+  const [error, setError] = useState('');
+
+  const submit = () => {
+    const p = parseFloat(portfolio), a = parseFloat(e0050), b = parseFloat(e981);
+    if ([p, a, b].some(Number.isNaN)) { setError('請完整輸入三項累計報酬率（%）'); return; }
+    const d = new Date(date);
+    onSave({ date: `${d.getMonth() + 1}/${d.getDate()}`, fullDate: date, portfolio: p, e0050: a, e981: b });
+  };
+
+  return (
+    <ModalShell title="記錄今日累計報酬率" onClose={onClose}>
+      <p style={{ fontSize: 12.5, color: '#8a8678', margin: '0 0 14px' }}>
+        建議每天收盤後記一次：投組的累計報酬率，以及 0050、00981A 同期間的累計報酬率（皆為 %）。
+      </p>
+      <Field label="日期"><input className="stock-app-input" type="date" value={date} onChange={e => setDate(e.target.value)} /></Field>
+      <Field label="我的投組累計報酬率 (%)"><input className="stock-app-input num" type="number" step="0.01" value={portfolio} onChange={e => setPortfolio(e.target.value)} placeholder="例：12.5" /></Field>
+      <Field label="0050 ETF 累計報酬率 (%)"><input className="stock-app-input num" type="number" step="0.01" value={e0050} onChange={e => setE0050(e.target.value)} placeholder="例：8.3" /></Field>
+      <Field label="00981A 累計報酬率 (%)"><input className="stock-app-input num" type="number" step="0.01" value={e981} onChange={e => setE981(e.target.value)} placeholder="例：6.1" /></Field>
+      {error && <p style={{ color: '#c0392b', fontSize: 12.5, margin: '4px 0 10px' }}>{error}</p>}
+      <div style={{ display: 'flex', gap: 8, marginTop: 16 }}>
+        <button className="stock-app-btn stock-app-btn-primary" style={{ flex: 1, justifyContent: 'center' }} onClick={submit}>儲存</button>
+        <button className="stock-app-btn" style={{ flex: 1, justifyContent: 'center' }} onClick={onClose}>取消</button>
+      </div>
+    </ModalShell>
+  );
+}
